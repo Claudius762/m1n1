@@ -3451,18 +3451,29 @@ static int dt_fill_asc_fw_placeholders(const fdt32_t *regions, int resv_node,
     if (addr_cells < 1 || addr_cells > 2 || size_cells < 1 || size_cells > 2)
         return -1;
 
-    for (u32 i = 0; i < num_segs; i++) {
-        int mem = fdt_node_offset_by_phandle(dt, fdt32_ld(&regions[i]));
+    /* `regions` points into dt; the fdt_set_name/fdt_setprop calls below
+     * can relocate the struct block, so snapshot the phandles first. */
+    fdt32_t *phandles = malloc(num_segs * sizeof(fdt32_t));
+    if (!phandles)
+        return -1;
+    memcpy(phandles, regions, num_segs * sizeof(fdt32_t));
+
+    int ret = 0;
+    for (u32 i = 0; i < num_segs && !ret; i++) {
+        int mem = fdt_node_offset_by_phandle(dt, fdt32_ld(&phandles[i]));
         if (mem < 0) {
             printf("FDT: ane memory-region phandle 0x%x unresolved\n",
-                   fdt32_ld(&regions[i]));
-            return -1;
+                   fdt32_ld(&phandles[i]));
+            ret = -1;
+            break;
         }
 
         int rlen = 0;
         const fdt32_t *reg = fdt_getprop(dt, mem, "reg", &rlen);
-        if (!reg || !rlen)
-            return -1;
+        if (!reg || !rlen) {
+            ret = -1;
+            break;
+        }
         bool empty = true;
         for (int c = 0; c < rlen / 4; c++)
             if (reg[c]) {
@@ -3485,27 +3496,34 @@ static int dt_fill_asc_fw_placeholders(const fdt32_t *regions, int resv_node,
         if (size_cells == 2)
             cells[n++] = cpu_to_fdt32(seg_size >> 32);
         cells[n++] = cpu_to_fdt32((u32)seg_size);
-        if (fdt_setprop(dt, mem, "reg", cells, n * sizeof(fdt32_t)) < 0)
-            return -1;
+        if (fdt_setprop(dt, mem, "reg", cells, n * sizeof(fdt32_t)) < 0) {
+            ret = -1;
+            break;
+        }
 
         /* Rename from <name>@0 to <name>@<phys> so the unit address
          * matches the populated reg. */
         const char *old = fdt_get_name(dt, mem, NULL);
-        const char *at = old ? strrchr(old, '@') : NULL;
-        size_t prefix = at ? (size_t)(at - old) : (old ? strlen(old) : 0);
+        if (!old) {
+            ret = -1;
+            break;
+        }
+        const char *at = strrchr(old, '@');
+        size_t prefix = at ? (size_t)(at - old) : strlen(old);
         char node_name[64];
-        if (prefix >= sizeof(node_name) - 24)
-            return -1;
+        if (prefix >= sizeof(node_name) - 24) {
+            ret = -1;
+            break;
+        }
         memcpy(node_name, old, prefix);
         snprintf(node_name + prefix, sizeof(node_name) - prefix, "@%lx", phys);
-        if (fdt_set_name(dt, mem, node_name) < 0)
-            return -1;
-
-        if (fdt_setprop_string(dt, mem, "status", "okay") < 0)
-            return -1;
+        if (fdt_set_name(dt, mem, node_name) < 0 ||
+            fdt_setprop_string(dt, mem, "status", "okay") < 0)
+            ret = -1;
     }
 
-    return 0;
+    free(phandles);
+    return ret;
 }
 
 static int dt_setup_ane(void)
@@ -3513,9 +3531,6 @@ static int dt_setup_ane(void)
     int armio = adt_path_offset(adt, "/arm-io");
     if (armio < 0)
         return 0;
-
-    int soc = fdt_path_offset(dt, "/soc");
-    int resv_node = fdt_path_offset(dt, "/reserved-memory");
 
     int child = armio;
     ADT_FOREACH_CHILD(adt, child)
@@ -3574,6 +3589,11 @@ static int dt_setup_ane(void)
                   seg[i].phys > UINT64_MAX - span ||
                   seg[i].phys < dram_base ||
                   seg[i].phys + span > cur_boot_args.phys_base;
+            for (u32 j = 0; j < i && !bad; j++) {
+                u64 span_j = ALIGN_UP((u64)seg[j].size, SZ_16K);
+                bad = seg[i].phys < seg[j].phys + span_j &&
+                      seg[j].phys < seg[i].phys + span;
+            }
         }
         if (bad)
             continue;
@@ -3583,6 +3603,14 @@ static int dt_setup_ane(void)
         int path[3] = {armio, child, 0};
         u64 base = 0;
         if (adt_get_reg(adt, path, "reg", 0, &base, NULL) < 0 || !base)
+            continue;
+
+        /* Re-resolve per engine: an earlier engine's edits under
+         * /reserved-memory relocate the FDT struct block and leave a
+         * cached offset dangling. /soc may be absent entirely. */
+        int soc = fdt_path_offset(dt, "/soc");
+        int resv_node = fdt_path_offset(dt, "/reserved-memory");
+        if (soc < 0)
             continue;
 
         /* FDT node names vary across device trees (ane@,
