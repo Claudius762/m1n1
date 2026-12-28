@@ -1491,8 +1491,14 @@ class HV(Reloadable):
         No ADT node is created, deliberately. Unlike virtio -- which Linux
         must discover through the device tree -- the TPM is found by Windows
         purely through ACPI: the TPM2 table's AddressOfControlArea and the
-        MSFT0101 device's _CRS. Mu is told the base out of band, so inventing
-        an ADT node here would describe the device to an OS that never looks.
+        MSFT0101 device's _CRS. Mu is told the base out of band through
+        /chosen/aura,tpm-base, which this method publishes as explicit 8-byte
+        little-endian data (never a Python int: adt.build_prop() would encode
+        a value below 4 GiB in 4 bytes).
+
+        Must be called before hv.start(): start() uploads the ADT to the
+        guest, so a property added afterwards would never reach Mu. Calling
+        it after start raises without touching the ADT, the CRB or an engine.
 
         Engine selection, fail-closed at every step:
 
@@ -1512,49 +1518,105 @@ class HV(Reloadable):
         BEFORE the CRB is mapped: if either refuses, this raises and the
         guest boots with no TPM at all -- byte-identical to today. That is
         the loud path; a TPM that silently forgot its state would cost a
-        BitLocker recovery prompt with no diagnostic pointing here.
+        BitLocker recovery prompt with no diagnostic pointing here. On any
+        failure, the swtpm engine and profile opened by this call are stopped
+        and closed; a caller-supplied engine stays with its caller. The ADT
+        property exists only after every step succeeded.
 
-        Returns the base so the caller can hand it to the firmware builder;
-        the control area Mu must publish is base + 0x40, NOT base.
+        Returns the base. The control area Mu publishes is base + 0x40, NOT
+        base.
         """
-        if base is None:
-            base = self.alloc_mmio_base(self.adt, 0x1000)
+        if getattr(self, "started", False):
+            raise RuntimeError(
+                "attach_tpm() must be called before hv.start(): the ADT is "
+                "already uploaded, so /chosen/aura,tpm-base would never "
+                "reach Mu")
 
-        if base & 0xfff:
-            raise ValueError(f"TPM base 0x{base:x} is not locality-aligned")
+        try:
+            chosen = self.adt["/chosen"]
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError(
+                "attach_tpm(): the ADT has no /chosen node for "
+                "/chosen/aura,tpm-base") from exc
+
+        if base is None:
+            base = alloc_mmio_base(self.adt, 0x1000)
+            if base is None:
+                raise ValueError(
+                    "attach_tpm(): no free MMIO window for the TPM CRB")
+
+        if base == 0 or (base & 0xfff):
+            raise ValueError(
+                f"TPM base 0x{base:x} is not a nonzero 4 KiB aligned page")
+        # Pack now so an out-of-range base fails before any side effect.
+        prop_bytes = struct.pack("<Q", base)
 
         tpm_dev = None
-        if profile is not None or engine is not None:
-            tpm_host = load_tpm_host()
-            if engine is None:
-                self.tpm_profile = tpm_host.TpmProfile(profile) \
-                    .open(create=create)  # loud on corruption/mismatch
-                engine = tpm_host.SwtpmEngine(self.tpm_profile.dir)
-                engine.start()
-            # Liveness probe (GetCapability): proves a TPM 2.0 engine parses
-            # commands without consuming the guest's own Startup transition.
-            tpm_host.probe(engine)
-            self.tpm_engine = engine
-            tpm_dev = TpmHostDevice(engine, tpm_host, verbose=verbose)
+        tpm_host = None
+        tpm_profile = None
+        active_engine = engine
+        engine_started = False
+        published = False
+        try:
+            if profile is not None or active_engine is not None:
+                tpm_host = load_tpm_host()
+                if active_engine is None:
+                    tpm_profile = tpm_host.TpmProfile(profile) \
+                        .open(create=create)  # loud on corruption/mismatch
+                    active_engine = tpm_host.SwtpmEngine(tpm_profile.dir)
+                    active_engine.start()
+                    engine_started = True
+                # Liveness probe (GetCapability): proves a TPM 2.0 engine parses
+                # commands without consuming the guest's own Startup transition.
+                tpm_host.probe(active_engine)
+                tpm_dev = TpmHostDevice(active_engine, tpm_host, verbose=verbose)
 
-        mode = 1 if tpm_dev is not None else 0
-        print(f"Adding TPM CRB @ 0x{base:x} (control area 0x{base + 0x40:x}, "
-              f"engine={'host' if mode else 'none/RC_FAILURE'})")
-        if self.p.hv_map_tpm(base, mode) < 0:
-            raise Exception("hv_map_tpm failed")
+            mode = 1 if tpm_dev is not None else 0
+            print(f"Adding TPM CRB @ 0x{base:x} (control area 0x{base + 0x40:x}, "
+                  f"engine={'host' if mode else 'none/RC_FAILURE'})")
+            if self.p.hv_map_tpm(base, mode) < 0:
+                raise Exception("hv_map_tpm failed")
 
-        # Registered only after the map succeeded, so a failed map cannot
-        # leave a handler answering for a device that does not exist.
-        self.tpm_dev = tpm_dev
+            # RESERVED, not a tracer: the EL2 hook owns every access in this page,
+            # and a tracer would fight it for the same faults.
+            self.add_tracer(irange(base, 0x1000), "TPM", TraceMode.RESERVED)
 
-        # RESERVED, not a tracer: the EL2 hook owns every access in this page,
-        # and a tracer would fight it for the same faults.
-        self.add_tracer(irange(base, 0x1000), "TPM", TraceMode.RESERVED)
-        self.tpm_base = base
-        return base
+            # Published last, after the CRB and engine are in place: if any
+            # earlier step failed, Mu finds no property and publishes no
+            # TPM2/MSFT0101. ADTNode maps '_' to '-', so this is
+            # /chosen/aura,tpm-base.
+            setattr(chosen, "aura,tpm_base", prop_bytes)
+
+            # Registered only after everything succeeded, so a failed attach
+            # cannot leave a handler or partial state behind.
+            self.tpm_dev = tpm_dev
+            self.tpm_engine = active_engine
+            self.tpm_profile = tpm_profile
+            self.tpm_base = base
+            published = True
+            return base
+        finally:
+            if not published:
+                if engine_started and active_engine is not None:
+                    try:
+                        active_engine.stop()
+                    except Exception as exc:
+                        print("attach_tpm: engine stop failed during error "
+                              f"cleanup: {exc}")
+                if tpm_profile is not None:
+                    try:
+                        tpm_profile.close()
+                    except Exception as exc:
+                        print("attach_tpm: profile close failed during error "
+                              f"cleanup: {exc}")
 
     def detach_tpm_engine(self):
-        """Stop the host engine and mark the NV store cleanly closed."""
+        """Stop the host engine and mark the NV store cleanly closed.
+
+        The ADT property and the EL2 mapping stay: the CRB still enumerates
+        and answers every command with TPM_RC_FAILURE, which is the honest
+        state for a TPM whose engine is gone.
+        """
         if self.tpm_engine is not None:
             try:
                 self.tpm_engine.stop()

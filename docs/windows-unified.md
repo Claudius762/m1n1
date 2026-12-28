@@ -85,7 +85,11 @@ firmware.
 
 TPM is attached only through `hv.attach_tpm(...)`; no attachment means no CRB
 mapping.  A refused or corrupt host store fails loud instead of presenting a
-TPM that can lose state.
+TPM that can lose state.  `attach_tpm()` records the locality page base in
+`/chosen/aura,tpm-base` as explicit 8-byte little-endian data for Mu's
+TPM2/MSFT0101 publisher, and must run before `hv.start()` (which uploads the
+ADT).  A failed attach publishes nothing, so the guest sees no TPM rather than
+a half-configured one.
 
 ## Media profile
 
