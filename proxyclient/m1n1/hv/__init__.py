@@ -129,6 +129,7 @@ class HV(Reloadable):
         self.tpm_dev = None
         self.tpm_profile = None
         self.tpm_engine = None
+        self.tpm_base = None
         self.xfer_dev = None
         self.xfer_transport = None
         self.xfer_base = None
@@ -1437,9 +1438,33 @@ class HV(Reloadable):
 
         self.p.exit(0)
 
+    def alloc_guest_mmio_base(self, size, alignment=0x4000):
+        """First free guest MMIO window that no ADT device or tracer uses.
+
+        alloc_mmio_base() only walks the ADT. Devices with no ADT node (the
+        TPM CRB, the xfer doorbell) are invisible to it, so a second default
+        allocation could hand out the same page. Skip every zone that already
+        has a reservation in mmio_maps as well, and keep scanning past a
+        window that is taken instead of giving up on the whole span.
+        """
+        span = usable_mmio_range(self.adt)
+        la = self.adt.build_addr_lookup()
+        reserved = [zone for zone, maps in self.mmio_maps.items() if maps]
+        for zone, devs in la.populate(span):
+            if len(devs) != 0:
+                continue
+            base = align_up(zone.start, alignment)
+            while zone.stop > base + size:
+                window = range(base, base + size)
+                if not any(window.start < r.stop and r.start < window.stop
+                           for r in reserved):
+                    return base
+                base += alignment
+        return None
+
     def attach_virtio(self, dev, base=None, irq=None, verbose=False):
         if base is None:
-            base = alloc_mmio_base(self.adt, 0x1000)
+            base = self.alloc_guest_mmio_base(0x1000)
         if irq is None:
             irq = alloc_aic_irq(self.adt)
 
@@ -1532,6 +1557,10 @@ class HV(Reloadable):
                 "already uploaded, so /chosen/aura,tpm-base would never "
                 "reach Mu")
 
+        if profile is not None and engine is not None:
+            raise ValueError(
+                "attach_tpm(): pass either profile or engine, not both")
+
         try:
             chosen = self.adt["/chosen"]
         except (KeyError, TypeError) as exc:
@@ -1539,15 +1568,22 @@ class HV(Reloadable):
                 "attach_tpm(): the ADT has no /chosen node for "
                 "/chosen/aura,tpm-base") from exc
 
+        # EL2 supports one CRB and has no unmap request, so a second attach
+        # would orphan the first mapping, engine and property.
+        if (getattr(self, "tpm_base", None) is not None
+                or getattr(self, "tpm_dev", None) is not None
+                or getattr(self, "tpm_engine", None) is not None
+                or chosen.getprop("aura,tpm-base") is not None):
+            raise RuntimeError(
+                "attach_tpm(): a TPM CRB is already attached; only one CRB "
+                "per guest is supported")
+
         if base is None:
-            base = alloc_mmio_base(self.adt, 0x1000)
+            base = self.alloc_guest_mmio_base(0x1000)
             if base is None:
                 raise ValueError(
                     "attach_tpm(): no free MMIO window for the TPM CRB")
-
-        if base == 0 or (base & 0xfff):
-            raise ValueError(
-                f"TPM base 0x{base:x} is not a nonzero 4 KiB aligned page")
+        self._check_tpm_base(base)
         # Pack now so an out-of-range base fails before any side effect.
         prop_bytes = struct.pack("<Q", base)
 
@@ -1556,6 +1592,8 @@ class HV(Reloadable):
         tpm_profile = None
         active_engine = engine
         engine_started = False
+        tracer_added = False
+        prop_set = False
         published = False
         try:
             if profile is not None or active_engine is not None:
@@ -1574,18 +1612,23 @@ class HV(Reloadable):
             mode = 1 if tpm_dev is not None else 0
             print(f"Adding TPM CRB @ 0x{base:x} (control area 0x{base + 0x40:x}, "
                   f"engine={'host' if mode else 'none/RC_FAILURE'})")
-            if self.p.hv_map_tpm(base, mode) < 0:
-                raise Exception("hv_map_tpm failed")
 
+            # Python-side reservations first: both can be rolled back. The
+            # EL2 mapping has no unmap request, so hv_map_tpm() is the last
+            # step that can fail: if it does, no tracer, no property and no
+            # registered state stay behind, and Mu never learns about a TPM.
             # RESERVED, not a tracer: the EL2 hook owns every access in this page,
             # and a tracer would fight it for the same faults.
             self.add_tracer(irange(base, 0x1000), "TPM", TraceMode.RESERVED)
+            tracer_added = True
 
-            # Published last, after the CRB and engine are in place: if any
-            # earlier step failed, Mu finds no property and publishes no
-            # TPM2/MSFT0101. ADTNode maps '_' to '-', so this is
-            # /chosen/aura,tpm-base.
+            # Mu finds the CRB through /chosen/aura,tpm-base. ADTNode maps
+            # '_' to '-', so this is /chosen/aura,tpm-base.
             setattr(chosen, "aura,tpm_base", prop_bytes)
+            prop_set = True
+
+            if self.p.hv_map_tpm(base, mode) < 0:
+                raise Exception("hv_map_tpm failed")
 
             # Registered only after everything succeeded, so a failed attach
             # cannot leave a handler or partial state behind.
@@ -1597,6 +1640,18 @@ class HV(Reloadable):
             return base
         finally:
             if not published:
+                if prop_set:
+                    try:
+                        delattr(chosen, "aura,tpm_base")
+                    except Exception as exc:
+                        print("attach_tpm: property rollback failed during "
+                              f"error cleanup: {exc}")
+                if tracer_added:
+                    try:
+                        self.del_tracer(irange(base, 0x1000), "TPM")
+                    except Exception as exc:
+                        print("attach_tpm: tracer rollback failed during "
+                              f"error cleanup: {exc}")
                 if engine_started and active_engine is not None:
                     try:
                         active_engine.stop()
@@ -1609,6 +1664,42 @@ class HV(Reloadable):
                     except Exception as exc:
                         print("attach_tpm: profile close failed during error "
                               f"cleanup: {exc}")
+
+    def _check_tpm_base(self, base):
+        """Reject a caller-chosen TPM base that cannot work in this guest.
+
+        The page must be a 4 KiB aligned address inside the 44-bit stage-2
+        IPA space, inside the guest's arm-io MMIO window (never in RAM or
+        below it), clear of every ADT device and clear of every MMIO window
+        already reserved in mmio_maps.
+        """
+        if (
+            not isinstance(base, int)
+            or isinstance(base, bool)
+            or base <= 0
+            or (base & 0xfff)
+            or base + 0x1000 > (1 << 44)
+        ):
+            raise ValueError(
+                f"TPM base {base!r} is not a nonzero 4 KiB aligned page "
+                "inside the 44-bit stage-2 IPA space")
+        span = usable_mmio_range(self.adt)
+        if base < span.start or base + 0x1000 > span.stop:
+            raise ValueError(
+                f"TPM base 0x{base:x} is outside the guest MMIO window "
+                f"0x{span.start:x}-0x{span.stop:x}")
+        window = range(base, base + 0x1000)
+        la = self.adt.build_addr_lookup()
+        for zone, devs in la.overlaps(window):
+            if devs:
+                raise ValueError(
+                    f"TPM base 0x{base:x} overlaps ADT device {devs[0][0]} "
+                    f"at 0x{zone.start:x}")
+        for zone, maps in self.mmio_maps.overlaps(window):
+            if maps:
+                raise ValueError(
+                    f"TPM base 0x{base:x} overlaps an existing MMIO window "
+                    f"at 0x{zone.start:x}")
 
     def verify_tpm_base_property(self, base):
         """Verify /chosen/aura,tpm-base in the ADT start() will upload.
@@ -1623,7 +1714,7 @@ class HV(Reloadable):
             or isinstance(base, bool)
             or base <= 0
             or (base & 0xfff)
-            or base + 0x1000 >= (1 << 64)
+            or base + 0x1000 > (1 << 44)
         ):
             raise ValueError(
                 f"TPM base {base!r} is not a nonzero 4 KiB aligned address")
@@ -1765,7 +1856,7 @@ class HV(Reloadable):
 
         if base is None:
             env = os.environ.get("M1N1_HV_XFER_BASE")
-            base = int(env, 0) if env else alloc_mmio_base(self.adt, HV_XFER_REGS_SIZE)
+            base = int(env, 0) if env else self.alloc_guest_mmio_base(HV_XFER_REGS_SIZE)
         if base is None:
             raise Exception("no free MMIO window for the xfer doorbell")
         if base % HV_XFER_REGS_SIZE:

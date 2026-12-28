@@ -89,7 +89,11 @@ TPM that can lose state.  `attach_tpm()` records the locality page base in
 `/chosen/aura,tpm-base` as explicit 8-byte little-endian data for Mu's
 TPM2/MSFT0101 publisher, and must run before `hv.start()` (which uploads the
 ADT).  A failed attach publishes nothing, so the guest sees no TPM rather than
-a half-configured one.
+a half-configured one.  One CRB per guest: a second `attach_tpm()` is refused.
+A default base skips every window already reserved in `mmio_maps` (default
+allocations for virtio, the TPM and the xfer doorbell never collide), and a
+caller-chosen base must be a 4 KiB aligned page inside the guest's arm-io MMIO
+window, clear of ADT devices and of existing MMIO reservations.
 
 ## Media profile
 

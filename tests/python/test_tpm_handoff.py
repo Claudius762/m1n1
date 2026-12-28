@@ -17,12 +17,16 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "proxyclient"))
 
 from m1n1 import hv as hv_module
-from m1n1.adt import ADTNodeStruct, load_adt
+from m1n1.adt import ADTNode, ADTNodeStruct, load_adt
 from m1n1.hv import HV
+from m1n1.hv.types import TraceMode
+from m1n1.utils import DictRangeMap, irange
 
 
 BASE = 0x200800000
 PROP = "aura,tpm-base"
+ARM_IO_START = 0x10000000
+ARM_IO_SIZE = 0x300000000  # 0x10000000..0x400000000: covers 4- and 8-byte bases
 
 
 def _node(name, props=None, children=None):
@@ -37,10 +41,36 @@ def _node(name, props=None, children=None):
     )
 
 
-def _adt(with_chosen=True):
-    children = [_node("chosen")] if with_chosen else []
-    raw = ADTNodeStruct.build(_node("device-tree", children=children))
-    return load_adt(raw)
+def _arm_io(devices=None, size=ARM_IO_SIZE):
+    return _node(
+        "arm-io",
+        props={
+            "#address-cells": struct.pack("<I", 2),
+            "#size-cells": struct.pack("<I", 2),
+            "ranges": struct.pack("<QQQ", ARM_IO_START, ARM_IO_START, size),
+        },
+        children=list(devices or []),
+    )
+
+
+def _adt(with_chosen=True, arm_io=None):
+    children = []
+    if with_chosen:
+        children.append(_node("chosen"))
+    children.append(arm_io if arm_io is not None else _arm_io())
+    root = _node(
+        "device-tree",
+        props={
+            "#address-cells": struct.pack("<I", 2),
+            "#size-cells": struct.pack("<I", 2),
+        },
+        children=children,
+    )
+    return load_adt(ADTNodeStruct.build(root))
+
+
+def _active_mmio_maps(hv):
+    return [(zone, maps) for zone, maps in hv.mmio_maps.items() if maps]
 
 
 def _raw_chosen_prop(adt):
@@ -149,7 +179,7 @@ def _make_hv(adt=None):
     hv = object.__new__(HV)
     hv.started = False
     hv.adt = adt if adt is not None else _adt()
-    hv.mmio_maps = {}
+    hv.mmio_maps = DictRangeMap()
     hv.dirty_maps = FakeDirtyMaps()
     hv.tpm_dev = None
     hv.tpm_engine = None
@@ -180,9 +210,9 @@ class TpmHandoffTests(unittest.TestCase):
                 self.assertIsNone(hv.tpm_engine)
                 self.assertIsNone(hv.tpm_profile)
                 self.assertEqual(hv.tpm_base, base)
-                zone, ident = next(iter(hv.mmio_maps))
+                (zone, maps), = _active_mmio_maps(hv)
                 self.assertEqual(zone, range(base, base + 0x1000))
-                self.assertEqual(ident, "TPM")
+                self.assertEqual(list(maps), ["TPM"])
 
     def test_publishes_only_with_engine_and_sets_state(self):
         host = FakeHost()
@@ -214,25 +244,153 @@ class TpmHandoffTests(unittest.TestCase):
             hv.attach_tpm(base=BASE, profile="/tmp/fresh", create=True)
         self.assertEqual(host.events[0], ("profile_open", "/tmp/fresh", True))
 
-    def test_default_base_uses_the_module_allocator(self):
+    def test_default_base_comes_from_the_arm_io_window(self):
         hv = _make_hv()
-        with mock.patch.object(
-            hv_module, "alloc_mmio_base", return_value=BASE
-        ) as alloc:
-            self.assertEqual(hv.attach_tpm(), BASE)
-        alloc.assert_called_once_with(hv.adt, 0x1000)
+        base = hv.attach_tpm()
+        self.assertEqual(base, ARM_IO_START)
+        self.assertEqual(_raw_chosen_prop(hv.adt),
+                         (8, struct.pack("<Q", base)))
+
+    def test_default_base_skips_windows_already_reserved(self):
+        hv = _make_hv()
+        first = hv.attach_tpm()
+        # The TPM has no ADT node; the next default allocation still skips it.
+        self.assertEqual(hv.alloc_guest_mmio_base(0x1000), first + 0x4000)
+
+        other = _make_hv()
+        other.add_tracer(irange(first, 0x1000), "OTHER", TraceMode.RESERVED)
+        self.assertEqual(other.attach_tpm(), first + 0x4000)
+
+    def test_no_free_mmio_window_fails_without_side_effects(self):
+        host = FakeHost()
+        # Smaller than one page plus the allocator's alignment slack.
+        hv = _make_hv(_adt(arm_io=_arm_io(size=0x1000)))
+        with _host(host):
+            with self.assertRaisesRegex(ValueError, "no free MMIO window"):
+                hv.attach_tpm()
+        self.assertEqual(host.events, [])
+        self.assertIsNone(_raw_chosen_prop(hv.adt))
+        self.assertEqual(hv.p.maps, [])
+
+    def test_second_attach_is_refused(self):
+        hv = _make_hv()
+        self.assertEqual(hv.attach_tpm(base=BASE), BASE)
+        host = FakeHost()
+        with _host(host):
+            with self.assertRaisesRegex(RuntimeError, "already attached"):
+                hv.attach_tpm(base=BASE + 0x4000, profile="/tmp/tpm-p0")
+        self.assertEqual(host.events, [])
+        self.assertEqual(hv.p.maps, [(BASE, 0)])
         self.assertEqual(_raw_chosen_prop(hv.adt),
                          (8, struct.pack("<Q", BASE)))
 
-    def test_no_free_mmio_window_fails_without_side_effects(self):
+    def test_published_property_alone_refuses_attach(self):
         hv = _make_hv()
-        with mock.patch.object(
-            hv_module, "alloc_mmio_base", return_value=None
-        ):
-            with self.assertRaisesRegex(ValueError, "no free MMIO window"):
-                hv.attach_tpm()
-        self.assertIsNone(_raw_chosen_prop(hv.adt))
+        setattr(hv.adt["/chosen"], "aura,tpm_base", struct.pack("<Q", BASE))
+        with self.assertRaisesRegex(RuntimeError, "already attached"):
+            hv.attach_tpm(base=BASE)
         self.assertEqual(hv.p.maps, [])
+
+    def test_profile_and_engine_together_is_refused(self):
+        host = FakeHost()
+        engine = CallerEngine()
+        hv = _make_hv()
+        with _host(host):
+            with self.assertRaisesRegex(ValueError, "not both"):
+                hv.attach_tpm(base=BASE, profile="/tmp/tpm-p0", engine=engine)
+        self.assertEqual(host.events, [])
+        self.assertEqual(engine.stop_calls, 0)
+        self.assertEqual(hv.p.maps, [])
+        self.assertIsNone(_raw_chosen_prop(hv.adt))
+
+    def test_base_must_be_a_plain_int_inside_the_ipa_space(self):
+        for base in (-0x1000, 0xfffffffffffff000, 1 << 44, True, "0x10000000"):
+            with self.subTest(base=base):
+                host = FakeHost()
+                hv = _make_hv()
+                with _host(host):
+                    with self.assertRaisesRegex(ValueError, "TPM base"):
+                        hv.attach_tpm(base=base, profile="/tmp/tpm-p0")
+                self.assertEqual(host.events, [])
+                self.assertEqual(hv.p.maps, [])
+                self.assertIsNone(_raw_chosen_prop(hv.adt))
+
+    def test_base_outside_the_mmio_window_is_refused(self):
+        for base in (ARM_IO_START - 0x4000, ARM_IO_START + ARM_IO_SIZE):
+            with self.subTest(base=hex(base)):
+                host = FakeHost()
+                hv = _make_hv()
+                with _host(host):
+                    with self.assertRaisesRegex(
+                        ValueError, "outside the guest MMIO window"
+                    ):
+                        hv.attach_tpm(base=base, profile="/tmp/tpm-p0")
+                self.assertEqual(host.events, [])
+                self.assertEqual(hv.p.maps, [])
+                self.assertIsNone(_raw_chosen_prop(hv.adt))
+
+    def test_base_overlapping_an_adt_device_is_refused(self):
+        dev = _node("dev", props={"reg": struct.pack("<QQ", BASE, 0x1000)})
+        hv = _make_hv(_adt(arm_io=_arm_io(devices=[dev])))
+        with self.assertRaisesRegex(ValueError, "overlaps ADT device"):
+            hv.attach_tpm(base=BASE)
+        self.assertEqual(hv.p.maps, [])
+        self.assertIsNone(_raw_chosen_prop(hv.adt))
+
+    def test_base_overlapping_an_existing_mmio_window_is_refused(self):
+        hv = _make_hv()
+        hv.add_tracer(irange(BASE, 0x1000), "OTHER", TraceMode.RESERVED)
+        with self.assertRaisesRegex(
+            ValueError, "overlaps an existing MMIO window"
+        ):
+            hv.attach_tpm(base=BASE)
+        self.assertEqual(hv.p.maps, [])
+        self.assertIsNone(_raw_chosen_prop(hv.adt))
+
+    def test_tracer_failure_rolls_back_engine_and_profile(self):
+        host = FakeHost()
+        hv = _make_hv()
+        with _host(host), mock.patch.object(
+            hv, "add_tracer", side_effect=RuntimeError("tracer failed")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "tracer failed"):
+                hv.attach_tpm(base=BASE, profile="/tmp/tpm-p0")
+        self.assertEqual(
+            host.events,
+            [
+                ("profile_open", "/tmp/tpm-p0", False),
+                ("engine_start", "/tmp/tpm-p0"),
+                ("probe", "/tmp/tpm-p0"),
+                ("engine_stop", "/tmp/tpm-p0"),
+                ("profile_close", "/tmp/tpm-p0"),
+            ],
+        )
+        self.assertEqual(hv.p.maps, [])
+        self.assertEqual(_active_mmio_maps(hv), [])
+        self.assertIsNone(_raw_chosen_prop(hv.adt))
+        self.assertIsNone(hv.tpm_engine)
+        self.assertIsNone(hv.tpm_profile)
+
+    def test_property_failure_rolls_back_tracer_and_engine(self):
+        host = FakeHost()
+        hv = _make_hv()
+        with _host(host), mock.patch.object(
+            ADTNode, "__setattr__", side_effect=RuntimeError("property failed")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "property failed"):
+                hv.attach_tpm(base=BASE, profile="/tmp/tpm-p0")
+        self.assertEqual(
+            host.events[-2:],
+            [
+                ("engine_stop", "/tmp/tpm-p0"),
+                ("profile_close", "/tmp/tpm-p0"),
+            ],
+        )
+        self.assertEqual(hv.p.maps, [])
+        self.assertEqual(_active_mmio_maps(hv), [])
+        self.assertIsNone(_raw_chosen_prop(hv.adt))
+        self.assertIsNone(hv.tpm_engine)
+        self.assertIsNone(hv.tpm_profile)
 
     def test_refuses_after_start_without_side_effects(self):
         host = FakeHost()
@@ -309,7 +467,7 @@ class TpmHandoffTests(unittest.TestCase):
         self.assertIsNone(hv.tpm_engine)
         self.assertIsNone(hv.tpm_profile)
         self.assertIsNone(hv.tpm_base)
-        self.assertEqual(hv.mmio_maps, {})
+        self.assertEqual(_active_mmio_maps(hv), [])
 
     def test_engine_start_failure_closes_profile_and_publishes_nothing(self):
         host = FakeHost()
@@ -350,7 +508,9 @@ class TpmHandoffTests(unittest.TestCase):
         self.assertIsNone(hv.tpm_dev)
         self.assertIsNone(hv.tpm_engine)
         self.assertIsNone(hv.tpm_profile)
-        self.assertEqual(hv.mmio_maps, {})
+        self.assertEqual(_active_mmio_maps(hv), [])
+        for zone, name in hv.mmio_maps.items():
+            self.assertNotIn("TPM", name)
 
     def test_caller_engine_is_left_to_its_caller_on_failure(self):
         host = FakeHost()
