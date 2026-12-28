@@ -8,7 +8,7 @@ from ..proxy import IODEV, START, EVENT, EXC, EXC_RET, ExcInfo
 from ..utils import *
 from ..sysreg import *
 from ..macho import MachO
-from ..adt import load_adt
+from ..adt import ADTNodeStruct, load_adt
 from .. import xnutools, shell
 
 from .gdbserver import *
@@ -1609,6 +1609,42 @@ class HV(Reloadable):
                     except Exception as exc:
                         print("attach_tpm: profile close failed during error "
                               f"cleanup: {exc}")
+
+    def verify_tpm_base_property(self, base):
+        """Verify /chosen/aura,tpm-base in the ADT start() will upload.
+
+        Mu's TPM ACPI publisher accepts only /chosen/aura,tpm-base with
+        exactly 8 little-endian bytes holding the 4 KiB-aligned locality page
+        base. Rebuild the ADT before hv.start() uploads it and require that
+        exact property, so a launcher never starts Mu without the handoff.
+        """
+        if (
+            not isinstance(base, int)
+            or isinstance(base, bool)
+            or base <= 0
+            or (base & 0xfff)
+            or base + 0x1000 >= (1 << 64)
+        ):
+            raise ValueError(
+                f"TPM base {base!r} is not a nonzero 4 KiB aligned address")
+        expected = struct.pack("<Q", base)
+        root = ADTNodeStruct.parse(self.adt.build())
+        for child in root.children:
+            props = {p.name.rstrip("\0"): p for p in child.properties}
+            name = props.get("name")
+            if name is None or name.value.rstrip(b"\0") != b"chosen":
+                continue
+            prop = props.get("aura,tpm-base")
+            if prop is None:
+                raise RuntimeError(
+                    "ADT has no /chosen/aura,tpm-base for Mu's TPM publisher")
+            if prop.size != 8 or prop.value != expected:
+                raise RuntimeError(
+                    "/chosen/aura,tpm-base is not the expected 8-byte "
+                    f"little-endian base 0x{base:x}: got {prop.size} bytes "
+                    f"{prop.value.hex()}")
+            return base
+        raise RuntimeError("ADT has no /chosen node for /chosen/aura,tpm-base")
 
     def detach_tpm_engine(self):
         """Stop the host engine and mark the NV store cleanly closed.

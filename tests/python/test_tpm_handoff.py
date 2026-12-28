@@ -381,5 +381,36 @@ class TpmHandoffTests(unittest.TestCase):
         self.assertIsNone(hv.tpm_profile)
 
 
+    def test_verify_tpm_base_property_reads_uploaded_adt_bytes(self):
+        hv = _make_hv()
+        with self.assertRaisesRegex(RuntimeError, "aura,tpm-base"):
+            hv.verify_tpm_base_property(BASE)
+        hv.attach_tpm(base=BASE)
+        self.assertEqual(hv.verify_tpm_base_property(BASE), BASE)
+
+    def test_verify_tpm_base_property_rejects_wrong_encoding_and_base(self):
+        hv = _make_hv()
+        hv.attach_tpm(base=BASE)
+        chosen = hv.adt["/chosen"]
+        setattr(chosen, "aura,tpm_base", struct.pack("<I", BASE & 0xffffffff))
+        with self.assertRaisesRegex(RuntimeError, "8-byte"):
+            hv.verify_tpm_base_property(BASE)
+        for bad in (0, BASE + 1, 0xfffffffffffff000):
+            with self.subTest(base=hex(bad)):
+                with self.assertRaises(ValueError):
+                    hv.verify_tpm_base_property(bad)
+
+    def test_run_guest_attaches_and_verifies_tpm_before_start(self):
+        source = (REPO / "proxyclient" / "tools" / "run_guest.py").read_text(
+            encoding="utf-8")
+        for flag in ("--attach-tpm", "--tpm-profile", "--tpm-create"):
+            self.assertIn(flag, source)
+        attach = source.index("hv.attach_tpm(")
+        verify = source.index("verify_tpm_base_property(")
+        start = source.rindex("hv.start()")
+        self.assertLess(attach, start)
+        self.assertLess(verify, start)
+
+
 if __name__ == "__main__":
     unittest.main()
