@@ -1,6 +1,10 @@
 from pathlib import Path
+import os
 import runpy
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -307,6 +311,130 @@ class WindowsUnifiedContractTests(unittest.TestCase):
         self.assertNotIn("0x20000000", runtime)
         self.assertIn("control->iova_base = dart_find_iova", runtime)
         self.assertNotIn("ACIO_CONTROL_IOVA_BASE", runtime)
+
+
+
+class SealJ873LineageTests(unittest.TestCase):
+    def _git(self, root: Path, *args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(root), *args], text=True
+        ).strip()
+
+    def _fixture(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name) / "m1n1"
+        (root / "src").mkdir(parents=True)
+        self._git(root, "init", "-q", "-b", "main")
+        self._git(root, "config", "user.email", "test@example.invalid")
+        self._git(root, "config", "user.name", "Test")
+        (root / "main.txt").write_text("main\n", encoding="utf-8")
+        self._git(root, "add", "main.txt")
+        self._git(root, "commit", "-q", "-m", "main base")
+        main_commit = self._git(root, "rev-parse", "HEAD")
+        self._git(root, "checkout", "-q", "--orphan", "j873")
+        self._git(root, "rm", "-rf", "-q", ".")
+        (root / "j873.txt").write_text("j873\n", encoding="utf-8")
+        self._git(root, "add", "j873.txt")
+        self._git(
+            root,
+            "commit",
+            "-q",
+            "-m",
+            "feat(dart): add dormant BCM4388 SID1 handoff core",
+        )
+        j873_commit = self._git(root, "rev-parse", "HEAD")
+        self._git(root, "checkout", "-q", "-b", "feat/tpm-chosen-base")
+        (root / "tpm.txt").write_text("tpm\n", encoding="utf-8")
+        self._git(root, "add", "tpm.txt")
+        self._git(root, "commit", "-q", "-m", "tpm feature")
+        feature_commit = self._git(root, "rev-parse", "HEAD")
+        return root, main_commit, j873_commit, feature_commit
+
+    def _builder(self):
+        return runpy.run_path(str(ROOT / "tools/build-j414s-windows-unified.py"))
+
+    def test_j873_lineage_policy_allows_descendant_feature_branches_only(self):
+        root, main_commit, j873_commit, feature_commit = self._fixture()
+        module = self._builder()
+        policy = module["j873_lineage_policy"](
+            root, "feat/tpm-chosen-base", feature_commit
+        )
+        self.assertEqual(policy["policy"], "j873-lineage")
+        self.assertEqual(policy["lineage_head"], j873_commit)
+        self.assertEqual(policy["merge_base"], j873_commit)
+        self.assertIn("feat/", policy["allowed_branch_prefixes"])
+        self.assertEqual(
+            module["j873_lineage_policy"](root, "j873", j873_commit)["merge_base"],
+            j873_commit,
+        )
+        self.assertIsNone(
+            module["j873_lineage_policy"](
+                root, "feat/tpm-chosen-base", main_commit
+            )
+        )
+        self.assertIsNone(
+            module["j873_lineage_policy"](root, "topic/other", j873_commit)
+        )
+
+    def test_mainline_snapshot_records_unrelated_j873_history(self):
+        root, main_commit, j873_commit, _ = self._fixture()
+        module = self._builder()
+        snapshot = module["mainline_snapshot"](root, j873_commit)
+        self.assertEqual(snapshot["head"], main_commit)
+        self.assertIsNone(snapshot["merge_base"])
+        self.assertEqual(snapshot["relation"], "no-common-ancestor")
+        self.assertIsNone(snapshot["cherry_distinct_commits"])
+        self.assertEqual(snapshot["j873_merge_base"], j873_commit)
+
+        self._git(root, "checkout", "-q", "-b", "feature-main", main_commit)
+        (root / "extra.txt").write_text("extra\n", encoding="utf-8")
+        self._git(root, "add", "extra.txt")
+        self._git(root, "commit", "-q", "-m", "extra")
+        extra = self._git(root, "rev-parse", "HEAD")
+        self._git(root, "checkout", "-q", "main")
+        (root / "main-only.txt").write_text("main only\n", encoding="utf-8")
+        self._git(root, "add", "main-only.txt")
+        self._git(root, "commit", "-q", "-m", "main ahead")
+        common = module["mainline_snapshot"](root, extra)
+        self.assertEqual(common["merge_base"], main_commit)
+        self.assertEqual(common["cherry_distinct_commits"], 1)
+        self.assertNotIn("relation", common)
+
+    def test_validate_seals_j873_lineage_and_records_no_common_ancestor(self):
+        root, main_commit, j873_commit, feature_commit = self._fixture()
+        validate = self._builder()["validate"]
+        validate.__globals__["WINDOWS_LINEAGES"] = (j873_commit,)
+        validate.__globals__["REQUIRED_SOURCE"] = {}
+        with patch.dict(os.environ, {"AURORADBG_SOURCE_FINGERPRINT": "f" * 64}):
+            branch, commit, proofs, provenance, source_state = validate(root)
+        self.assertEqual(branch, "feat/tpm-chosen-base")
+        self.assertEqual(commit, feature_commit)
+        self.assertEqual(proofs, {})
+        self.assertTrue(source_state["clean"])
+        self.assertEqual(source_state["fingerprint"], "f" * 64)
+        self.assertEqual(provenance["branch_policy"]["policy"], "j873-lineage")
+        self.assertEqual(
+            provenance["branch_policy"]["lineage_head"], j873_commit
+        )
+        self.assertEqual(
+            provenance["branch_policy"]["merge_base"], j873_commit
+        )
+        snapshot = provenance["mainline_snapshot"]
+        self.assertEqual(snapshot["head"], main_commit)
+        self.assertIsNone(snapshot["merge_base"])
+        self.assertEqual(snapshot["relation"], "no-common-ancestor")
+        self.assertIsNone(snapshot["cherry_distinct_commits"])
+        self.assertEqual(snapshot["j873_merge_base"], j873_commit)
+        self.assertEqual(provenance["windows_native_aic_ancestor"], j873_commit)
+
+        for branch in ("topic/unrelated", "feat/unrelated"):
+            self._git(root, "checkout", "-q", "-B", branch, main_commit)
+            validate.__globals__["WINDOWS_LINEAGES"] = (main_commit,)
+            with self.subTest(branch=branch), self.assertRaisesRegex(
+                SystemExit, "refusing branch"
+            ):
+                validate(root)
 
 
 if __name__ == "__main__":
