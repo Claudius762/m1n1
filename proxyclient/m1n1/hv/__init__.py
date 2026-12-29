@@ -1438,23 +1438,78 @@ class HV(Reloadable):
 
         self.p.exit(0)
 
+    @staticmethod
+    def _mmio_reserved(maps):
+        """True if a mmio_maps entry is more than HV.init()'s baseline HW."""
+        return any(
+            ident != "HW" or entry[0] != TraceMode.OFF
+            for ident, entry in maps.items())
+
+    def _chosen_tpm_base_window(self):
+        try:
+            raw = self.adt["/chosen"].getprop("aura,tpm-base")
+        except (KeyError, TypeError, AttributeError):
+            return None
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            base = raw
+        elif isinstance(raw, (bytes, bytearray)) and len(raw) == 8:
+            base = struct.unpack("<Q", raw)[0]
+        else:
+            return None
+        if base <= 0 or (base & 0xfff) or base + 0x1000 > (1 << 44):
+            return None
+        return irange(base, 0x1000)
+
+    def _stage2_ipa_limit(self):
+        u = getattr(self, "u", None)
+        if u is not None:
+            try:
+                parange = int(u.mrs(ID_AA64MMFR0_EL1)) & 0xf
+                pa_bits = (32, 36, 40, 42, 44, 48, 52)[parange]
+                return 1 << min(44, pa_bits)
+            except (AttributeError, IndexError, OSError, TypeError, ValueError):
+                pass
+        return 1 << 36
+
+    def _guest_ram_window(self):
+        ram_base = getattr(self, "ram_base", None)
+        ram_size = getattr(self, "ram_size", None)
+        if ram_base is None or ram_size is None:
+            ba = getattr(getattr(self, "u", None), "ba", None)
+            if ba is None:
+                return None
+            try:
+                ram_base = int(ba.phys_base) & ~0xffffffff
+                ram_size = int(ba.mem_size_actual)
+            except (AttributeError, TypeError, ValueError):
+                return None
+        if not ram_size:
+            return None
+        return irange(ram_base, ram_size)
+
     def alloc_guest_mmio_base(self, size, alignment=0x4000):
         """First free guest MMIO window that no ADT device or tracer uses.
 
         alloc_mmio_base() only walks the ADT. Devices with no ADT node (the
         TPM CRB, the xfer doorbell) are invisible to it, so a second default
-        allocation could hand out the same page. Skip every zone that already
-        has a reservation in mmio_maps as well, and keep scanning past a
-        window that is taken instead of giving up on the whole span.
+        allocation could hand out the same page. Skip every non-baseline
+        mmio_maps reservation and /chosen/aura,tpm-base as well; HV.init()'s
+        baseline "HW"/TraceMode.OFF /arm-io tracer is not a reservation.
         """
         span = usable_mmio_range(self.adt)
         la = self.adt.build_addr_lookup()
-        reserved = [zone for zone, maps in self.mmio_maps.items() if maps]
+        reserved = [
+            zone for zone, maps in self.mmio_maps.items()
+            if self._mmio_reserved(maps)
+        ]
+        tpm_window = self._chosen_tpm_base_window()
+        if tpm_window is not None:
+            reserved.append(tpm_window)
         for zone, devs in la.populate(span):
             if len(devs) != 0:
                 continue
             base = align_up(zone.start, alignment)
-            while zone.stop > base + size:
+            while zone.stop >= base + size:
                 window = range(base, base + size)
                 if not any(window.start < r.stop and r.start < window.stop
                            for r in reserved):
@@ -1573,6 +1628,7 @@ class HV(Reloadable):
         if (getattr(self, "tpm_base", None) is not None
                 or getattr(self, "tpm_dev", None) is not None
                 or getattr(self, "tpm_engine", None) is not None
+                or getattr(self, "tpm_profile", None) is not None
                 or chosen.getprop("aura,tpm-base") is not None):
             raise RuntimeError(
                 "attach_tpm(): a TPM CRB is already attached; only one CRB "
@@ -1673,22 +1729,29 @@ class HV(Reloadable):
         below it), clear of every ADT device and clear of every MMIO window
         already reserved in mmio_maps.
         """
+        ipa_limit = self._stage2_ipa_limit()
         if (
             not isinstance(base, int)
             or isinstance(base, bool)
             or base <= 0
             or (base & 0xfff)
-            or base + 0x1000 > (1 << 44)
+            or base + 0x1000 > ipa_limit
         ):
             raise ValueError(
                 f"TPM base {base!r} is not a nonzero 4 KiB aligned page "
-                "inside the 44-bit stage-2 IPA space")
+                f"inside the {ipa_limit.bit_length() - 1}-bit stage-2 IPA space")
         span = usable_mmio_range(self.adt)
         if base < span.start or base + 0x1000 > span.stop:
             raise ValueError(
                 f"TPM base 0x{base:x} is outside the guest MMIO window "
                 f"0x{span.start:x}-0x{span.stop:x}")
         window = range(base, base + 0x1000)
+        ram_window = self._guest_ram_window()
+        if (ram_window is not None and window.start < ram_window.stop
+                and ram_window.start < window.stop):
+            raise ValueError(
+                f"TPM base 0x{base:x} overlaps guest RAM "
+                f"0x{ram_window.start:x}-0x{ram_window.stop:x}")
         la = self.adt.build_addr_lookup()
         for zone, devs in la.overlaps(window):
             if devs:
@@ -1696,7 +1759,7 @@ class HV(Reloadable):
                     f"TPM base 0x{base:x} overlaps ADT device {devs[0][0]} "
                     f"at 0x{zone.start:x}")
         for zone, maps in self.mmio_maps.overlaps(window):
-            if maps:
+            if self._mmio_reserved(maps):
                 raise ValueError(
                     f"TPM base 0x{base:x} overlaps an existing MMIO window "
                     f"at 0x{zone.start:x}")
@@ -1709,12 +1772,13 @@ class HV(Reloadable):
         base. Rebuild the ADT before hv.start() uploads it and require that
         exact property, so a launcher never starts Mu without the handoff.
         """
+        ipa_limit = self._stage2_ipa_limit()
         if (
             not isinstance(base, int)
             or isinstance(base, bool)
             or base <= 0
             or (base & 0xfff)
-            or base + 0x1000 > (1 << 44)
+            or base + 0x1000 > ipa_limit
         ):
             raise ValueError(
                 f"TPM base {base!r} is not a nonzero 4 KiB aligned address")

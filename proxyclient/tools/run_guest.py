@@ -156,14 +156,17 @@ for i in args.command:
 if args.shell:
     run_shell(hv.shell_locals, "Entering hypervisor shell. Type ^D to start the guest.")
 
-if args.attach_tpm or args.tpm_profile is not None:
-    tpm_base = hv.attach_tpm(
-        profile=args.tpm_profile, create=args.tpm_create)
-    hv.verify_tpm_base_property(tpm_base)
-    print(f"TPM handoff: /chosen/aura,tpm-base = 0x{tpm_base:x} "
-          "verified for Mu")
+try:
+    if args.attach_tpm or args.tpm_profile is not None:
+        tpm_base = hv.attach_tpm(
+            profile=args.tpm_profile, create=args.tpm_create)
+        hv.verify_tpm_base_property(tpm_base)
+        print(f"TPM handoff: /chosen/aura,tpm-base = 0x{tpm_base:x} "
+              "verified for Mu")
 
-hv.start()
+    hv.start()
+finally:
+    hv.detach_tpm_engine()
 
 run_shell(hv.shell_locals, "Hypervisor exited. Entering shell.")
 

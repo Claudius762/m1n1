@@ -70,7 +70,15 @@ def _adt(with_chosen=True, arm_io=None):
 
 
 def _active_mmio_maps(hv):
-    return [(zone, maps) for zone, maps in hv.mmio_maps.items() if maps]
+    active = []
+    for zone, maps in hv.mmio_maps.items():
+        filtered = {
+            ident: entry for ident, entry in maps.items()
+            if not (ident == "HW" and entry[0] == TraceMode.OFF)
+        }
+        if filtered:
+            active.append((zone, filtered))
+    return active
 
 
 def _raw_chosen_prop(adt):
@@ -175,17 +183,24 @@ class CallerEngine:
         self.stop_calls += 1
 
 
-def _make_hv(adt=None):
-    hv = object.__new__(HV)
+class FakeUtils:
+    def __init__(self, parange):
+        self.parange = parange
+
+    def mrs(self, reg):
+        return self.parange
+
+
+def _make_hv(adt=None, parange=None):
+    hv = HV(None, FakeProxy(), None)
     hv.started = False
     hv.adt = adt if adt is not None else _adt()
     hv.mmio_maps = DictRangeMap()
     hv.dirty_maps = FakeDirtyMaps()
-    hv.tpm_dev = None
-    hv.tpm_engine = None
-    hv.tpm_profile = None
-    hv.tpm_base = None
-    hv.p = FakeProxy()
+    # Match HV.init(): the baseline /arm-io HM tracer is TraceMode.OFF.
+    hv.add_tracer(irange(ARM_IO_START, ARM_IO_SIZE), "HW", TraceMode.OFF)
+    if parange is not None:
+        hv.u = FakeUtils(parange)
     return hv
 
 
@@ -261,10 +276,30 @@ class TpmHandoffTests(unittest.TestCase):
         other.add_tracer(irange(first, 0x1000), "OTHER", TraceMode.RESERVED)
         self.assertEqual(other.attach_tpm(), first + 0x4000)
 
+    def test_default_base_accepts_an_exact_fit_window(self):
+        hv = _make_hv(_adt(arm_io=_arm_io(size=0x1000)))
+        self.assertEqual(hv.attach_tpm(), ARM_IO_START)
+        self.assertEqual(_raw_chosen_prop(hv.adt),
+                         (8, struct.pack("<Q", ARM_IO_START)))
+
+    def test_base_under_baseline_hw_tracer_is_accepted(self):
+        hv = _make_hv()
+        # HV.init() reserved the whole arm-io window as HW/OFF.
+        self.assertEqual(hv.attach_tpm(base=ARM_IO_START), ARM_IO_START)
+        self.assertEqual(_raw_chosen_prop(hv.adt),
+                         (8, struct.pack("<Q", ARM_IO_START)))
+
+    def test_allocator_skips_published_tpm_base_property(self):
+        hv = _make_hv()
+        setattr(hv.adt["/chosen"], "aura,tpm_base",
+                struct.pack("<Q", ARM_IO_START))
+        self.assertEqual(hv.alloc_guest_mmio_base(0x1000),
+                         ARM_IO_START + 0x4000)
+
     def test_no_free_mmio_window_fails_without_side_effects(self):
         host = FakeHost()
-        # Smaller than one page plus the allocator's alignment slack.
-        hv = _make_hv(_adt(arm_io=_arm_io(size=0x1000)))
+        # Smaller than one 4 KiB TPM page.
+        hv = _make_hv(_adt(arm_io=_arm_io(size=0x800)))
         with _host(host):
             with self.assertRaisesRegex(ValueError, "no free MMIO window"):
                 hv.attach_tpm()
@@ -303,8 +338,14 @@ class TpmHandoffTests(unittest.TestCase):
         self.assertEqual(hv.p.maps, [])
         self.assertIsNone(_raw_chosen_prop(hv.adt))
 
+    def test_stage2_ipa_limit_uses_the_cpu_pa_range(self):
+        self.assertEqual(_make_hv()._stage2_ipa_limit(), 1 << 36)
+        self.assertEqual(_make_hv(parange=2)._stage2_ipa_limit(), 1 << 40)
+        self.assertEqual(_make_hv(parange=4)._stage2_ipa_limit(), 1 << 44)
+
     def test_base_must_be_a_plain_int_inside_the_ipa_space(self):
-        for base in (-0x1000, 0xfffffffffffff000, 1 << 44, True, "0x10000000"):
+        for base in (-0x1000, 0xfffffffffffff000, 1 << 36, 1 << 44, True,
+                     "0x10000000"):
             with self.subTest(base=base):
                 host = FakeHost()
                 hv = _make_hv()
@@ -328,6 +369,15 @@ class TpmHandoffTests(unittest.TestCase):
                 self.assertEqual(host.events, [])
                 self.assertEqual(hv.p.maps, [])
                 self.assertIsNone(_raw_chosen_prop(hv.adt))
+
+    def test_base_overlapping_guest_ram_is_refused(self):
+        hv = _make_hv()
+        hv.ram_base = ARM_IO_START
+        hv.ram_size = 0x2000
+        with self.assertRaisesRegex(ValueError, "overlaps guest RAM"):
+            hv.attach_tpm(base=ARM_IO_START)
+        self.assertEqual(hv.p.maps, [])
+        self.assertIsNone(_raw_chosen_prop(hv.adt))
 
     def test_base_overlapping_an_adt_device_is_refused(self):
         dev = _node("dev", props={"reg": struct.pack("<QQ", BASE, 0x1000)})
@@ -570,6 +620,12 @@ class TpmHandoffTests(unittest.TestCase):
         start = source.rindex("hv.start()")
         self.assertLess(attach, start)
         self.assertLess(verify, start)
+        try_block = source.rindex("try:", 0, attach)
+        finally_block = source.index("finally:", start)
+        detach = source.index("hv.detach_tpm_engine()", finally_block)
+        self.assertLess(try_block, attach)
+        self.assertLess(start, finally_block)
+        self.assertLess(finally_block, detach)
 
 
 if __name__ == "__main__":
