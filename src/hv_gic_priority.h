@@ -3,6 +3,19 @@
 #ifndef HV_GIC_PRIORITY_H
 #define HV_GIC_PRIORITY_H
 
+#ifdef HV_GIC_PRIORITY_HOST_TEST
+/* Host build: same shim style as src/hv_xfer.h. */
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+/* `unsigned long`, not uint64_t: on the aarch64-linux-gnu target uint64_t IS
+ * unsigned long. */
+typedef unsigned long u64;
+#else
+#include "types.h"
+#endif
+
 /*
  * Byte-array accessors for GICD_IPRIORITYR and GICR_IPRIORITYR.
  *
@@ -16,8 +29,6 @@
  * Accesses that start inside the array but extend past its end touch only the
  * bytes that exist; the remaining bytes read as zero.
  */
-
-#include <stdbool.h>
 
 static inline bool gic_priority_width_valid(int width)
 {

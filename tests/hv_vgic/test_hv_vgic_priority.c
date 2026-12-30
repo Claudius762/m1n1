@@ -17,15 +17,10 @@
  */
 
 #include <assert.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-typedef uint8_t u8;
-typedef uint32_t u32;
-typedef unsigned long u64;
-
+#define HV_GIC_PRIORITY_HOST_TEST 1
 #include "hv_gic_priority.h"
 
 #define GICD_BYTES 1020u
