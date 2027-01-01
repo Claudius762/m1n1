@@ -85,6 +85,31 @@ class WindowsUnifiedContractTests(unittest.TestCase):
             builder,
         )
         self.assertIn('"regression_recovery": True', builder)
+        self.assertIn("build_directory(args.output, root)", builder)
+        self.assertIn('f"work-{root_key}"', builder)
+        self.assertNotIn('args.output.resolve() / "work"', builder)
+        self.assertNotIn("Seeding incremental m1n1 build", builder)
+        self.assertNotIn('"cp", "-cR"', builder)
+
+    def test_build_directory_is_isolated_per_resolved_source_root(self) -> None:
+        module = runpy.run_path(
+            str(ROOT / "tools/build-j414s-windows-unified.py")
+        )
+        build_directory = module["build_directory"]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            checkout_a = Path(directory) / "a"
+            checkout_b = Path(directory) / "b"
+            a = build_directory(output, checkout_a)
+            b = build_directory(output, checkout_b)
+            self.assertNotEqual(a, b)
+            self.assertEqual(a, build_directory(output, checkout_a))
+            self.assertEqual(a.parent, output.resolve())
+            self.assertTrue(a.name.startswith("work-"))
+            self.assertNotEqual(a.name, "work")
+            self.assertNotEqual(b.name, "work")
+            # The old shared and seeded directory must not be created.
+            self.assertFalse((output.resolve() / "work").exists())
 
     def test_j813_seal_describes_only_the_m5_air_target(self) -> None:
         module = runpy.run_path(

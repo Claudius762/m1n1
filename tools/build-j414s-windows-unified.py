@@ -466,6 +466,19 @@ def validate(root: Path) -> tuple[str, str, dict[str, str], dict[str, object], d
     return branch, commit, proofs, provenance, source_state
 
 
+def build_directory(output: Path, root: Path) -> Path:
+    """Return the compiler state directory for one resolved source root.
+
+    The Makefile only tracks file times for `.S` files, `kboot_gpu.c`,
+    `src/math` and the Rust static library, so sharing one build directory
+    across checkouts can reuse objects from another tree in an image sealed
+    under this commit. Keep one directory per source root and never seed it
+    from another root's objects.
+    """
+    root_key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
+    return output.resolve() / f"work-{root_key}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -496,18 +509,7 @@ def main() -> int:
             "AURORADBG_SOURCE_FINGERPRINT must contain the full SHA-256 source identity"
         )
     artifact_root = args.output.resolve() / commit / fingerprint
-    # Compiler state is shared across source commits. `make` still performs
-    # dependency checks, but a new commit no longer starts from an empty tree.
-    build_dir = args.output.resolve() / "work"
-    if not build_dir.is_dir():
-        previous = sorted(
-            (candidate for candidate in args.output.resolve().glob("*/work") if candidate.is_dir()),
-            key=lambda candidate: candidate.stat().st_mtime,
-            reverse=True,
-        )
-        if previous:
-            print(f"Seeding incremental m1n1 build from {previous[0]}")
-            subprocess.run(["cp", "-cR", str(previous[0]), str(build_dir)], check=True)
+    build_dir = build_directory(args.output, root)
     subprocess.run(
         [
             "make",
