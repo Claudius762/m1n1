@@ -32,6 +32,10 @@ class MtpHandoffContractTests(unittest.TestCase):
         self.assertIn('rtkit_init("mtp-handoff"', SOURCE)
         self.assertIn("rtkit_set_phys_window(mtp_handoff.rtkit", SOURCE)
         self.assertIn("rtkit_boot_timed(mtp_handoff.rtkit, MTP_READY_TIMEOUT)", SOURCE)
+        self.assertIn(
+            "rtkit_set_buffer_pool(mtp_handoff.rtkit, MTP_RTKIT_POOL_PHYS", SOURCE
+        )
+        self.assertIn("rtkit_set_early_ap_power(mtp_handoff.rtkit, true)", SOURCE)
         rollback = SOURCE.index("static void mtp_handoff_rollback")
         stop = SOURCE.index("asc_cpu_stop(mtp_handoff.asc)", rollback)
         release = SOURCE.index("rtkit_free(mtp_handoff.rtkit)", rollback)
@@ -59,6 +63,9 @@ class MtpHandoffContractTests(unittest.TestCase):
         self.assertIn("J414S_MTP_FIXED_BUFFER_SIZE 0x100000ULL", SOURCE)
         self.assertIn(
             "mtp_handoff.sram_base = mtp_platform->fixed_buffer_base;", SOURCE
+        )
+        self.assertIn(
+            "mtp_handoff.sram_size = mtp_platform->fixed_buffer_size", SOURCE
         )
         self.assertIn("rtkit_set_phys_window(mtp_handoff.rtkit", SOURCE)
 
